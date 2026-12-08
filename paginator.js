@@ -1,4 +1,14 @@
-const wait = ms => new Promise(resolve => setTimeout(resolve, ms))
+// One-frame settle wait for the page-turn lock (readest
+// docs/review/UI_SNAPPINESS.md §2.2). Replaces the old flat 100ms post-turn
+// wait: a single frame is enough for the non-animated path's layout to
+// settle. rAF is paused in hidden/occluded windows, so it is raced against a
+// short timeout to keep background turns (e.g. narration page-follow) from
+// deadlocking the lock.
+const nextFrame = () => new Promise(resolve => {
+    if (typeof requestAnimationFrame !== 'function') return setTimeout(resolve, 0)
+    const timer = setTimeout(resolve, 32)
+    requestAnimationFrame(() => { clearTimeout(timer); resolve() })
+})
 
 // WebKit before Safari 17 (iOS <= 16) resolves the `document.fonts.ready`
 // promise synchronously while purging still-loading `@font-face`s during a
@@ -197,7 +207,9 @@ const VIEW_TRANSITION_CLASSES = [
 
 const RELEASE_VELOCITY_WINDOW_MS = 90
 const RELEASE_PAUSE_THRESHOLD_MS = 80
-const SLIDE_RELEASE_PROJECTION_MS = 240
+// Drag-release fling projection (readest docs/review/UI_SNAPPINESS.md §2.3):
+// shortened with the turn motion budget so a released drag settles promptly.
+const SLIDE_RELEASE_PROJECTION_MS = 160
 const LAYERED_EDGE_REGION = 0.18
 const LAYERED_EARLY_CLAIM_PX = 6
 const LAYERED_EARLY_SAMPLE_INTERVAL_MS = 80
@@ -259,7 +271,16 @@ const updatePlaybackRate = (animation, rate) => {
     try { animation.playbackRate = rate } catch { /* unsupported */ }
 }
 
-const injectViewTransitionStyles = () => {
+// Page-turn motion targets (readest docs/review/UI_SNAPPINESS.md §2.3): a
+// page turn is the app's highest-frequency interaction, so push/slide
+// settles in 200ms; the curl is the "authored moment" and keeps a little
+// more room at 300ms. E-ink and reduced-motion readers never reach these
+// durations — without the `animated` attribute (or with `eink`) turns snap
+// instantly.
+export const PAGE_TURN_MS = 200
+export const PAGE_CURL_MS = 300
+
+export const injectViewTransitionStyles = () => {
     const id = 'foliate-view-transition-styles'
     if (document.getElementById(id)) return
     const style = document.createElement('style')
@@ -290,14 +311,14 @@ const injectViewTransitionStyles = () => {
        top of the still outgoing page. */
     .foliate-vt-slide.foliate-vt-forward::view-transition-old(foliate-turn) {
         z-index: 1;
-        animation: foliate-turn-slide-out-left 300ms cubic-bezier(0.25, 0.46, 0.45, 0.94) both;
+        animation: foliate-turn-slide-out-left ${PAGE_TURN_MS}ms cubic-bezier(0.25, 0.46, 0.45, 0.94) both;
         box-shadow: 0 0 24px rgba(0, 0, 0, 0.35);
     }
     .foliate-vt-slide.foliate-vt-forward.foliate-vt-right::view-transition-old(foliate-turn) {
         animation-name: foliate-turn-slide-out-right;
     }
     .foliate-vt-slide.foliate-vt-backward::view-transition-new(foliate-turn) {
-        animation: foliate-turn-slide-in-left 300ms cubic-bezier(0.25, 0.46, 0.45, 0.94) both;
+        animation: foliate-turn-slide-in-left ${PAGE_TURN_MS}ms cubic-bezier(0.25, 0.46, 0.45, 0.94) both;
         box-shadow: 0 0 24px rgba(0, 0, 0, 0.35);
     }
     .foliate-vt-slide.foliate-vt-backward.foliate-vt-right::view-transition-new(foliate-turn) {
@@ -344,13 +365,13 @@ const injectViewTransitionStyles = () => {
         z-index: 1;
         -webkit-mask-image: radial-gradient(circle at 108% 108%, transparent calc(var(--foliate-fold) - 6%), black var(--foliate-fold));
         mask-image: radial-gradient(circle at 108% 108%, transparent calc(var(--foliate-fold) - 6%), black var(--foliate-fold));
-        animation: foliate-turn-curl-fold 450ms cubic-bezier(0.3, 0.1, 0.4, 1) both;
+        animation: foliate-turn-curl-fold ${PAGE_CURL_MS}ms cubic-bezier(0.3, 0.1, 0.4, 1) both;
     }
     .foliate-vt-curl.foliate-vt-eat-left::view-transition-old(foliate-turn) {
         z-index: 1;
         -webkit-mask-image: radial-gradient(circle at -8% 108%, transparent calc(var(--foliate-fold) - 6%), black var(--foliate-fold));
         mask-image: radial-gradient(circle at -8% 108%, transparent calc(var(--foliate-fold) - 6%), black var(--foliate-fold));
-        animation: foliate-turn-curl-fold 450ms cubic-bezier(0.3, 0.1, 0.4, 1) both;
+        animation: foliate-turn-curl-fold ${PAGE_CURL_MS}ms cubic-bezier(0.3, 0.1, 0.4, 1) both;
     }
     .foliate-vt-curl::view-transition-new(foliate-turn) {
         animation: none;
@@ -1289,6 +1310,7 @@ export class Paginator extends HTMLElement {
     #anchor = 0 // anchor view to a fraction (0-1), Range, or Element
     #justAnchored = false
     #locked = false // while true, prevent any further navigation
+    #queuedTurnDir = 0 // at most one turn direction coalesced while locked
     #styles
     #styleMap = new WeakMap()
     #mediaQuery = matchMedia('(prefers-color-scheme: dark)')
@@ -2667,7 +2689,7 @@ export class Paginator extends HTMLElement {
         for (const a of drag.anims) {
             const duration = a.effect.getTiming().duration
             a.currentTime = drag.progress * 0.999
-                * (typeof duration === 'number' ? duration : 300)
+                * (typeof duration === 'number' ? duration : PAGE_TURN_MS)
         }
     }
     // Resolve a finger-tracked layered turn: play the paused animations to
@@ -3033,7 +3055,7 @@ export class Paginator extends HTMLElement {
                 const dragStartX = this.#dragTranslateX
                 this.#dragTranslateX = 0
                 return slideTurnAnimation(
-                    this.#container, this.scrollProp, offset, exitSign, width, 300,
+                    this.#container, this.scrollProp, offset, exitSign, width, PAGE_TURN_MS,
                     () => id !== this.#slideTurnId,
                     // Reposition the background segments for the new scroll
                     // offset while both pages are off-screen.
@@ -3059,7 +3081,7 @@ export class Paginator extends HTMLElement {
             // cssAnimateScroll path even for large sections (readest#4768).
             if (!this.hasAttribute('gpu-composite')
                 && this.#renderedViewSize > RAF_ANIMATE_SCROLL_THRESHOLD) {
-                return rafAnimateScroll(startPosition, offset, 300, easeOutQuad, x => {
+                return rafAnimateScroll(startPosition, offset, PAGE_TURN_MS, easeOutQuad, x => {
                     this.#container[this.scrollProp] = x
                     if (!this.scrolled) this.#replaceBackground()
                 }).then(() => {
@@ -3095,7 +3117,7 @@ export class Paginator extends HTMLElement {
                 this.scrollProp,
                 startPosition,
                 offset,
-                300,
+                PAGE_TURN_MS,
             ).then(() => {
                 this.#isAnimating = false
                 this.#bgAnimContext = null
@@ -3776,7 +3798,14 @@ export class Paginator extends HTMLElement {
             if (this.sections[index]?.linear !== 'no') return index
     }
     async #turnPage(dir, distance) {
-        if (this.#locked) return
+        if (this.#locked) {
+            // Coalesce, don't drop (readest docs/review/UI_SNAPPINESS.md
+            // §2.2): rapid taps and key repeats landing while a turn is in
+            // flight fold into a single pending slot — a newer request
+            // overwrites the slot, so the queue can never grow past one turn.
+            this.#queuedTurnDir = dir
+            return
+        }
         this.#locked = true
         const prev = dir === -1
         const shouldGo = await (prev ? this.#scrollPrev(distance) : this.#scrollNext(distance))
@@ -3794,8 +3823,13 @@ export class Paginator extends HTMLElement {
                 anchor: prev ? () => 1 : () => 0,
             })
         }
-        if (shouldGo || !this.hasAttribute('animated')) await wait(100)
+        if (shouldGo || !this.hasAttribute('animated')) await nextFrame()
         this.#locked = false
+        if (this.#queuedTurnDir) {
+            const queuedDir = this.#queuedTurnDir
+            this.#queuedTurnDir = 0
+            await this.#turnPage(queuedDir)
+        }
     }
     async prev(distance) {
         return await this.#turnPage(-1, distance)
